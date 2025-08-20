@@ -1,0 +1,7 @@
+pandas #manipulação de dados
+numpy 
+scipy # cobre os filtros e transformadas de sinal.
+scikit-learn # cobre RandomForest, SVM, pipelines etc.
+joblib #salva/carrega os modelos
+matplotlib # visualização 
+seaborn # visualização

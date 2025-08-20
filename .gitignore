@@ -1,0 +1,24 @@
+# Ignorar dados grandes de entrada/saída
+# *.csv
+*.json
+*.joblib
+
+# Cache do Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.pkl
+
+# Arquivos temporários de execução
+*.log
+*.tmp
+
+# Configurações locais (VS Code, etc.)
+.vscode/
+*.code-workspace
+
+# Ambientes virtuais
+venv/
+.env/
+.venv/
