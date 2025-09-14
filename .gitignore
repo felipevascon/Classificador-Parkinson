@@ -22,3 +22,7 @@ __pycache__/
 venv/
 .env/
 .venv/
+
+# Ignora a pasta de testes e prints
+testes/
+Plots/
