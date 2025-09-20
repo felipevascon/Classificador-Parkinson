@@ -1,41 +1,40 @@
 # =================================================================================================
-# 03-predicao_ml.py
+# 03-Predicao_ML.py
 # -------------------------------------------------------------------------------------------------
 # PROPÓSITO (VISÃO GERAL)
-#   Aplica um classificador supervisionado (Random Forest, treinado previamente) para rotular
-#   janelas de um CSV *sem rótulos* contendo acelerometria tri-axial (ax, ay, az). O fluxo replica
-#   o preparo do treinamento: pré-processamento, janelamento, extração de *features* espectrais e
-#   predição por janela, com suavização temporal.
+#   Aplicar um classificador (Random Forest) previamente treinado para rotular janelas de um CSV
+#   *sem rótulos* contendo acelerometria tri-axial (ax, ay, az). O fluxo replica fielmente o
+#   preparo do treinamento: pré-processamento, janelamento, extração de *features* espectrais e
+#   predição por janela, com opção de suavização temporal.
 #
 #   (1) Leitura do CSV (timestamp, ax, ay, az[, contexto]).
 #   (2) Estimação da Fs a partir do timestamp; se divergir da Fs do treino, reamostra (anti-alias).
-#   (3) Pré-processamento: detrend + bandpass (2–12 Hz) + |a| (magnit.)
-#   (4) Janelamento e *features* (Welch): f_dom, SNR, potência por sub-bandas, entropia, etc.
-#   (5) Alinhamento de colunas de *features* conforme o treino.
-#   (6) Predição por janela (uso correto da ordem de clf.classes_) + suavização temporal (votação).
+#   (3) Pré-processamento: detrend + bandpass (2–12 Hz) + |a| (magnitude).
+#   (4) Janelamento e *features* (Welch): f_dom, SNR, potências por sub-bandas, entropia, etc.
+#   (5) Alinhamento de colunas conforme o treino.
+#   (6) Predição (respeitando a ordem de clf.classes_) + suavização por votação deslizante.
 #   (7) Expansão das predições para amostras; CSV final com label_pred (+ probabilidades).
-#   (8) Plots diagnósticos opcionais.
+#   (8) Plots e tabela-resumo PNG opcionais.
 #
 # NOTAS ACADÊMICAS (motivação das *features*):
-#   • Welch (PSD): menor variância que FFT direta, estável em janelas curtas.
-#   • f_dom: TP (~4–6 Hz) e TE (~7–10 Hz) ocupam faixas parcialmente distintas.
-#   • p_3_6, p_6_9, p_9_12 e razões (p_3_6/p_6_9 etc.) reforçam a localização espectral do tremor.
-#   • Entropia espectral alta sugere ausência de tremor patológico (energia mais “espalhada”).
-#   • SNR e “peak_sharpness” quantificam a “nitidez” do pico do tremor.
+#   • Welch (PSD): menor variância que FFT “simples”, estável com janelas curtas (segundos).
+#   • f_dom: TP (~4–6 Hz) e TE (~7–10 Hz) ocupam faixas distintas → discriminatividade.
+#   • p_3_6, p_6_9, p_9_12 e razões entre bandas (p_3_6/p_6_9 etc.) explicitam “onde” está a energia.
+#   • Entropia espectral: energia mais espalhada (maior entropia) costuma indicar ausência de tremor
+#     patológico; picos “finos” (baixa entropia + SNR alto) favorecem TP/TE.
 #
-# FORMATO DE ENTRADA/SAÍDA (resumo)
+# ENTRADA/SAÍDA
 #   IN : CSV com colunas obrigatórias timestamp, ax, ay, az (e opcional 'contexto').
 #        • timestamp: inteiro em ms (Unix ms) ou string parseável por pandas.to_datetime.
-#   OUT: (1) simulacao_predita.csv — colunas de entrada + label_pred (+ proba_*)
-#        (2) predicoes_por_janela.csv — features e predições por janela (depuração).
+#   OUT: (1) Data/Processed/pred_simulacao_ctx.csv — amostra-a-amostra, com label_pred (+ prob_*).
+#        (2) Data/Processed/pred_por_janela.csv     — features e predições por janela (debug/auditoria).
+#        (3) Data/Processed/pred_resumo.csv         — contagens por classe + total de amostras.
+#        (4) Data/Plots/Predições/pred_resumo.png   — mesma tabela em PNG para slides.
 #
-# PRÁTICAS DE SEGURANÇA/ROBUSTEZ
-#   • Estimativa de Fs robusta (range global + modo dos deltas).
-#   • Reamostragem “segura” quando Fs_in ≠ Fs_treino (anti-alias + resample_poly).
-#   • Falhas/avisos com mensagens acionáveis (o que checar/ajustar).
-# -------------------------------------------------------------------------------------------------
-# REQUISITOS
-#   pip install numpy pandas scipy scikit-learn joblib matplotlib
+# ROBUSTEZ
+#   • Estimativa de Fs robusta a jitter (range global + modo dos deltas).
+#   • Reamostragem segura (anti-alias + resample_poly) quando Fs_in ≠ Fs_treino.
+#   • Decodificação robusta de classes (tokens -> nomes humanos), preservando a ordem de predict_proba.
 # =================================================================================================
 
 from __future__ import annotations
@@ -48,74 +47,55 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy import signal
+
+# ====== Backend headless para salvar figuras sem abrir janelas (execução por CLI) ======
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+# =======================================================================================
+
 
 # =================================== CAMINHOS / CONFIG ===================================
 
-CSV_IN   = r"C:\Users\felip\Classificador-DP\Data\Raw\simulacao_ctx_90min.csv"         # entrada
-CSV_OUT  = r"C:\Users\felip\Classificador-DP\Data\Processed\pred_simulacao_ctx.csv"     # saída por amostra
-WIN_CSV  = r"C:\Users\felip\Classificador-DP\Data\Processed\pred_por_janela.csv"       # OUT depuração
+# Entrada/saídas
+CSV_IN   = r"C:\Users\felip\Classificador-DP\Data\Raw\simulacao_teste_sintetico.csv"          # entrada (sem rótulos)
+CSV_OUT  = r"C:\Users\felip\Classificador-DP\Data\Processed\pred_simulacao_ctx.csv"      # saída por amostra
+WIN_CSV  = r"C:\Users\felip\Classificador-DP\Data\Processed\pred_por_janela.csv"         # saída por janela (debug)
+RESUMO_CSV = r"C:\Users\felip\Classificador-DP\Data\Processed\pred_resumo.csv"
 
-MODEL_PATH   = r"C:\Users\felip\Classificador-DP\Models\modelo.joblib"
+# >>> Usar o modelo OTIMIZADO (melhor desempenho no hold-out)
+MODEL_PATH   = r"C:\Users\felip\Classificador-DP\Models\modelo_otimizado.joblib"
 LABELS_JSON  = r"C:\Users\felip\Classificador-DP\Models\labels.json"
 
-# Parâmetros de janelamento (devem coincidir com o treino)
+# Parâmetros de janelamento (serão sobrescritos se existirem no artefato)
 WIN_SEG      = 4.0
 OVERLAP_FRAC = 0.75
 
 # Pré-processamento (mesmos do treino)
 BANDPASS     = (2.0, 12.0)  # Hz
 
-# Saída
+# Controle de saída
 SAVE_PROBAS_PER_SAMPLE = True
+SMOOTH_K = 5  # suavização temporal por votação deslizante (ímpar; 1 desliga)
 
-# Suavização temporal (votação deslizante)
-SMOOTH_K = 5  # ímpar; 1 = sem suavização
-
-# Plots
+# Plots / Tabelas (para slides)
 PLOTAR = True
 PLOTS_DIR = r"C:\Users\felip\Classificador-DP\Data\Plots\Predições"
+
 
 # ============================== UTILIDADES DE SINAL / FEATURES ==============================
 
 def detectar_fs_por_timestamp(idx) -> float:
-    """
-    Estima a frequência de amostragem (Fs, em Hz) a partir do índice temporal (ms numérico
-    ou datetime), de forma **robusta** a jitter/rounding.
-
-    Estratégia:
-      1) Converte timestamp para milissegundos como *array NumPy*.
-      2) Calcula Fs_range = (N-1) / (Δt_total em segundos) — estável globalmente.
-      3) Calcula Fs_mode  = 1000 / modo(deltas_ms arredondados) — capta o passo efetivo.
-      4) Escolhe um candidato plausível e “clampa” para 10–200 Hz.
-
-    Parâmetros
-    ----------
-    idx : array-like/datetime index
-        Índice temporal a partir do qual Fs será estimada.
-
-    Retorna
-    -------
-    float
-        Fs estimada em Hz.
-
-    Observações
-    -----------
-    • Em séries muito curtas (<3 pontos) retorna 50.0 Hz como fallback neutro.
-    • O clamp 10–200 Hz evita números absurdos em caso de ruído severo.
-    """
+    """Estima Fs (Hz) a partir do índice temporal, robusta a jitter/rounding."""
     s = pd.Series(idx).dropna()
     if np.issubdtype(s.dtype, np.datetime64):
-        t_ms = s.astype("int64").to_numpy() / 1e6  # ns -> ms
+        t_ms = s.astype("int64").to_numpy() / 1e6  # ns → ms
     else:
         t_ms = s.astype("float64").to_numpy()
-
     if t_ms.size < 3:
         return 50.0
-
     dt_total_ms = t_ms[-1] - t_ms[0]
     fs_range = (t_ms.size - 1) / (dt_total_ms / 1000.0) if dt_total_ms > 0 else np.nan
-
     diffs = np.diff(t_ms)
     diffs = diffs[diffs > 0]
     if diffs.size:
@@ -125,14 +105,13 @@ def detectar_fs_por_timestamp(idx) -> float:
         fs_mode = 1000.0 / dt_mode_ms if dt_mode_ms > 0 else np.nan
     else:
         fs_mode = np.nan
-
     fs_candidates = [x for x in (fs_mode, fs_range) if np.isfinite(x)]
     fs_est = fs_candidates[0] if fs_candidates else 50.0
     return float(np.clip(fs_est, 10.0, 200.0))
 
 
 def bandpass_filter(x: np.ndarray, fs: float, low: float, high: float, order: int = 4) -> np.ndarray:
-    """Filtro Butterworth passa-faixa [low, high] Hz para focar em 2–12 Hz e reduzir LF/HF."""
+    """Filtro Butterworth passa-faixa [low, high] Hz (remove LF/HF e foca 2–12 Hz)."""
     nyq = 0.5 * fs
     lown, highn = max(low/nyq, 1e-6), min(high/nyq, 0.99999)
     b, a = signal.butter(order, [lown, highn], btype="band")
@@ -140,23 +119,7 @@ def bandpass_filter(x: np.ndarray, fs: float, low: float, high: float, order: in
 
 
 def preprocess(df: pd.DataFrame, fs: float, band: Tuple[float, float]) -> pd.DataFrame:
-    """
-    Remove tendência (detrend) por eixo, aplica o passa-faixa e computa a magnitude |a|.
-
-    Parâmetros
-    ----------
-    df : DataFrame
-        Colunas obrigatórias: 'ax', 'ay', 'az'. Outras colunas são preservadas.
-    fs : float
-        Frequência de amostragem, em Hz.
-    band : (float, float)
-        Par (low, high) de corte do filtro Butterworth (Hz).
-
-    Retorna
-    -------
-    DataFrame
-        Mesmo shape de entrada + coluna 'amag' (magnitude).
-    """
+    """Detrend por eixo + passa-faixa + magnitude |a| (robusta à orientação do sensor)."""
     out = df.copy()
     for c in ["ax", "ay", "az"]:
         out[c] = signal.detrend(out[c].values)
@@ -166,47 +129,17 @@ def preprocess(df: pd.DataFrame, fs: float, band: Tuple[float, float]) -> pd.Dat
 
 
 def window_indices(n: int, win_size: int, step: int) -> List[Tuple[int, int]]:
-    """
-    Calcula pares (início, fim) de janelas semi-sobrepostas.
-
-    Parâmetros
-    ----------
-    n : int
-        Número total de amostras.
-    win_size : int
-        Tamanho da janela (amostras).
-    step : int
-        Passo entre janelas (amostras).
-
-    Retorna
-    -------
-    list[tuple[int,int]]
-        Lista de (start, end) inclusivo-exclusivo.
-    """
+    """Gera pares (início, fim) de janelas semi-sobrepostas (intervalo [s,e))."""
     starts = np.arange(0, max(n - win_size + 1, 0), step, dtype=int)
     return [(s, s + win_size) for s in starts]
 
 
 def spectral_features_mag(mag: np.ndarray, fs: float) -> Dict[str, float]:
     """
-    Extrai *features* espectrais a partir de |a| em uma janela (Welch, nperseg<=256).
-
-    Métricas
-    --------
-    • f_dom: frequência do pico do PSD.
-    • p_3_6, p_6_9, p_9_12: potências por sub-bandas (Hz).
-    • trem_frac: fração da energia 3–9 Hz.
-    • snr: pico / mediana do PSD (robusto).
-    • spec_entropy: entropia de potência (p log p).
-    • peak_sharpness: pico / média local ±0.5 Hz.
-    • dom_band: índice da banda dominante (0/1/2).
-    • ratio_tp_te, ratio_te_tp: razões de faixas.
-    • rms: amplitude RMS na janela.
-
-    Retorna
-    -------
-    dict
-        Dicionário com todas as métricas listadas.
+    *Features* espectrais a partir de |a| numa janela via Welch (nperseg ≤ 256):
+    - f_dom (Hz), p_total (3–12 Hz), p_3_6, p_6_9, p_9_12, trem_frac (3–9 / (3–12)),
+      snr (pico/mediana), spec_entropy (Shannon), peak_sharpness (pico / média local ±0.5 Hz),
+      dom_band (0/1/2), razões inter-bandas (ratio_tp_te, ratio_te_tp), rms.
     """
     f, Pxx = signal.welch(mag, fs=fs, nperseg=min(len(mag), 256))
 
@@ -248,33 +181,13 @@ def spectral_features_mag(mag: np.ndarray, fs: float) -> Dict[str, float]:
 
 
 def extract_features(df_prep: pd.DataFrame, fs: float) -> Tuple[pd.DataFrame, List[Tuple[int,int]]]:
-    """
-    Realiza janelamento e extrai *features* por janela.
-
-    Parâmetros
-    ----------
-    df_prep : DataFrame
-        Sinal já pré-processado (colunas 'ax','ay','az' e 'amag').
-    fs : float
-        Fs em Hz.
-
-    Retorna
-    -------
-    (DataFrame, list[tuple[int,int]])
-        DataFrame de *features* (linhas=janelas) e lista de índices (start, end) por janela.
-
-    Levanta
-    -------
-    ValueError
-        Se a série for muito curta para gerar ao menos uma janela.
-    """
+    """Janelamento + *features* por janela. Lança ValueError se não houver ao menos uma janela."""
     n = len(df_prep)
     win_size = int(WIN_SEG * fs)
     step = int(max(1, win_size * (1 - OVERLAP_FRAC)))
     idxs = window_indices(n, win_size, step)
     if not idxs:
         raise ValueError("Série muito curta para os parâmetros de janela.")
-
     feats = []
     amag = df_prep["amag"].values
     for (s, e) in idxs:
@@ -284,21 +197,7 @@ def extract_features(df_prep: pd.DataFrame, fs: float) -> Tuple[pd.DataFrame, Li
 
 
 def majority_vote(labels: List[int], k: int = 5) -> List[int]:
-    """
-    Suaviza rótulos com votação deslizante de comprimento k (k ímpar).
-
-    Parâmetros
-    ----------
-    labels : list[int]
-        Sequência de rótulos inteiros (p. ex., códigos categóricos).
-    k : int
-        Tamanho da janela de votação. Ímpar; k=1 desabilita.
-
-    Retorna
-    -------
-    list[int]
-        Sequência suavizada.
-    """
+    """Suavização por votação deslizante de tamanho k (impõe consistência temporal)."""
     if k < 3 or k % 2 == 0:
         return labels
     from collections import Counter
@@ -306,39 +205,22 @@ def majority_vote(labels: List[int], k: int = 5) -> List[int]:
     out = []
     for i in range(len(labels)):
         a, b = max(0, i - half), min(len(labels), i + half + 1)
-        win = labels[a:b]
-        c = Counter(win)
+        c = Counter(labels[a:b])
         out.append(c.most_common(1)[0][0])
     return out
+
 
 # ===================================== I/O / MODELO / RESAMPLE ============================
 
 def read_csv_unlabeled(csv_path: str) -> pd.DataFrame:
-    """
-    Lê CSV (timestamp, ax, ay, az[, contexto]) e define índice datetime.
-
-    Comportamento
-    -------------
-    • Aceita 'timestamp' inteiro em ms (Unix ms) ou string parseável.
-    • Ordena por timestamp e remove duplicatas mantendo a primeira ocorrência
-      (duplicatas podem surgir de merges/loggers diferentes).
-
-    Retorna
-    -------
-    DataFrame
-        Colunas ['ax','ay','az'] (+ 'contexto' se existir), index datetime.
-    """
+    """Lê CSV (timestamp, ax, ay, az[, contexto]), define índice datetime, ordena e remove duplicatas."""
     df = pd.read_csv(csv_path)
     req = {"timestamp", "ax", "ay", "az"}
     if not req.issubset(df.columns):
         raise ValueError(f"CSV precisa conter colunas: {req}")
-
     ts = df["timestamp"]
-    if np.issubdtype(ts.dtype, np.number):
-        idx = pd.to_datetime(ts, unit="ms", errors="coerce")
-    else:
-        idx = pd.to_datetime(ts, errors="coerce")
-
+    idx = pd.to_datetime(ts, unit="ms", errors="coerce") if np.issubdtype(ts.dtype, np.number) \
+          else pd.to_datetime(ts, errors="coerce")
     cols = ["ax", "ay", "az"] + (["contexto"] if "contexto" in df.columns else [])
     out = df[cols].copy()
     out.index = idx
@@ -354,36 +236,30 @@ def _to_int_scalar(x) -> int:
         x = x[0]
     if isinstance(x, (np.integer,)):
         return int(x)
-    if isinstance(x, (float,)):
+    if isinstance(x, float):
         return int(round(x))
-    if isinstance(x, (int,)):
+    if isinstance(x, int):
         return x
-    if isinstance(x, (str,)):
+    if isinstance(x, str):
         return int(x.strip())
     return int(x)
 
 
 def _normalize_label_mapping(label_obj) -> Dict[int, str]:
     """
-    Normaliza mapeamentos comuns para {idx:int -> nome:str}.
-
-    Aceita
-    ------
-    • {nome: idx}  |  {idx: nome}
-    • {"labels": {...}} / {"label_map": {...}}
-    • {"labels": [lista_de_nomes]} -> idx = posição
+    Normaliza mapeamentos para {idx:int -> nome:str}.
+    Aceita:
+      • {nome: idx}  |  {idx: nome}
+      • {"labels": {...}} / {"label_map": {...}}
+      • {"labels": [lista_de_nomes]} → idx = posição
     """
     if isinstance(label_obj, dict) and ("labels" in label_obj or "label_map" in label_obj):
-        inner = label_obj.get("labels", label_obj.get("label_map"))
-        label_obj = inner
-
+        label_obj = label_obj.get("labels", label_obj.get("label_map"))
     inv: Dict[int, str] = {}
-
     if isinstance(label_obj, list):
         for i, name in enumerate(label_obj):
             inv[int(i)] = str(name)
         return inv
-
     if isinstance(label_obj, dict):
         if not label_obj:
             return inv
@@ -395,34 +271,22 @@ def _normalize_label_mapping(label_obj) -> Dict[int, str]:
             for idx, name in label_obj.items():   # {idx: nome}
                 inv[_to_int_scalar(idx)] = str(name)
         return inv
-
     raise ValueError("Formato de mapeamento de rótulos não reconhecido.")
 
 
 def load_model_and_labels(model_path: str, labels_json_fallback: str):
     """
     Carrega artefato do modelo.
-
-    Formatos suportados
-    -------------------
-    A) classificador puro (ex.: RandomForestClassifier)
-    B) dict {"model","label_map","features","fs","win_seg","overlap"}
-
-    Retorna
-    -------
-    (clf, inv_label_map, feature_order, meta)
-        clf : estimador scikit-learn.
-        inv_label_map : dict[int->str] com nomes humanos por índice/label do modelo.
-        feature_order : ordem de colunas esperada (ou None).
-        meta : metadados opcionais do treino (fs, win_seg, overlap).
+    Formatos suportados:
+      A) Estimador scikit-learn
+      B) dict {"model","label_map","features","fs","win_seg","overlap"}
+    Retorna (clf, inv_label_map, feature_order, meta).
     """
     obj = joblib.load(model_path)
-
     clf = obj
     label_map_obj = None
     feat_order = None
     meta = {}
-
     if isinstance(obj, dict):
         clf = obj.get("model", clf)
         label_map_obj = obj.get("label_map", None)
@@ -430,104 +294,89 @@ def load_model_and_labels(model_path: str, labels_json_fallback: str):
         for k in ("fs", "win_seg", "overlap"):
             if k in obj:
                 meta[k] = obj[k]
-
     if label_map_obj is None and Path(labels_json_fallback).exists():
         with open(labels_json_fallback, "r", encoding="utf-8") as f:
             label_map_obj = json.load(f)
-
     if label_map_obj is not None:
         inv_label_map = _normalize_label_mapping(label_map_obj)
     else:
         if hasattr(clf, "classes_"):
-            # classes_ pode conter nomes (strings) ou inteiros; preservamos a ordem
             inv_label_map = {int(i): str(c) for i, c in enumerate(clf.classes_)}
         else:
             raise ValueError("Não foi possível determinar o mapeamento de rótulos.")
-
     return clf, inv_label_map, feat_order, meta
 
 
 def align_feature_columns(df_feats: pd.DataFrame, expected_order: List[str] | None) -> pd.DataFrame:
-    """
-    Garante que a ordem/nomes de *features* batem com o treino.
-
-    Comportamento
-    -------------
-    • Se expected_order é None, devolve uma cópia de df_feats.
-    • Caso contrário, cria colunas faltantes com 0.0 e reordena exatamente.
-    """
+    """Garante que a ordem/nomes de *features* batem com o treino. Cria faltantes com 0.0 e reordena."""
     if expected_order is None:
         return df_feats.copy()
     out = df_feats.copy()
     for col in expected_order:
         if col not in out.columns:
             out[col] = 0.0
+    # reporta *extras* (não usadas) — apenas informativo
+    extras = [c for c in out.columns if c not in expected_order]
+    if extras:
+        print(f"[info] {len(extras)} features extras presentes (serão ignoradas).")
     return out[expected_order]
 
 
 def resample_to_fs(df_in: pd.DataFrame, fs_out: float) -> pd.DataFrame:
-    """
-    Reamostra o dataframe (index datetime) para uma Fs alvo usando anti-alias + `resample_poly`.
-
-    Passos
-    ------
-    1) Interpola para um eixo equiespaçado (em s) — ameniza irregularidades.
-    2) Aplica filtro passa-baixa de segurança e `resample_poly` (p/q inteiros aproximados).
-    3) Reconstrói índice datetime regular em fs_out e reatribui 'contexto' por forward-fill.
-
-    Observação
-    ----------
-    • Preserva conteúdo < ~0.45*min(fs_in, fs_out), reduzindo riscos de aliasing.
-    """
+    """Reamostra (index datetime) para Fs alvo com anti-alias + resample_poly. Preserva conteúdo útil."""
     if not np.issubdtype(df_in.index.dtype, np.datetime64):
         raise ValueError("Index deve ser datetime para reamostrar.")
-
-    # Fs de entrada (média pelo range)
-    t = df_in.index.view("int64").astype(np.float64) / 1e9  # segundos unix
+    t = df_in.index.view("int64").astype(np.float64) / 1e9  # segundos
     fs_in = (len(t) - 1) / (t[-1] - t[0])
     if not np.isfinite(fs_in) or fs_in <= 0:
-        raise ValueError("Não foi possível estimar Fs de entrada para reamostragem.")
-
+        raise ValueError("Não foi possível estimar Fs de entrada.")
     cols_num = ["ax", "ay", "az"]
     cols_ctx = [c for c in df_in.columns if c not in cols_num]
-
-    # Sinais numéricos como arrays equiespaçados por interp linear
     t_uniform_in = np.linspace(t[0], t[-1], len(t))
     X = np.vstack([np.interp(t_uniform_in, t, df_in[c].to_numpy()) for c in cols_num])
-
-    # Razões inteiras aproximadas para resample_poly
     ratio = fs_out / fs_in
     q = max(1, int(round(100 / max(ratio, 1e-9))))
     p = max(1, int(round(ratio * q)))
-
-    # Anti-alias extra (corte 0.45*min(fs_in, fs_out))
     fc = 0.45 * min(fs_in, fs_out)
     b, a = signal.butter(4, fc / (0.5 * fs_in))
     X_f = signal.filtfilt(b, a, X, axis=1)
-
     X_rs = signal.resample_poly(X_f, p, q, axis=1)
     n_out = X_rs.shape[1]
-
-    # Novo índice datetime regular em fs_out
     dt = 1.0 / fs_out
     t_uniform_out = np.arange(n_out) * dt + t_uniform_in[0]
     new_index = pd.to_datetime(t_uniform_out, unit="s")
-
     df_num = pd.DataFrame(X_rs.T, index=new_index, columns=cols_num)
-
-    # contexto por forward fill no novo índice
     if cols_ctx:
         ctx = df_in[cols_ctx].reindex(df_num.index, method="ffill")
         out = pd.concat([df_num, ctx], axis=1)
     else:
         out = df_num
-
     return out
 
-# ======================================== PLOTS ========================================
+
+# ======================================== PLOTS / TABELA PNG ========================================
+
+def _short_tag(class_name: str) -> str:
+    """
+    Gera tags curtas para nomes humanos:
+      - contém "parkinson" -> TP
+      - contém "essencial" -> TE
+      - contém "sem_tremor" ou "sem tremor" -> SemTremorPatologico (STP)
+      - fallback: remove espaços/acentos e retorna string compacta
+    """
+    n = class_name.lower()
+    if "parkinson" in n:
+        return "TP"
+    if "essencial" in n:
+        return "TE"
+    if ("sem_tremor" in n) or ("sem tremor" in n):
+        return "SemTremorPatologico"
+    # fallback seguro
+    return "".join(ch for ch in class_name if ch.isalnum() or ch == "_")
+
 
 def plot_distribuicao_janelas(y_pred_names: List[str], out_dir: Path):
-    """Salva/mostra histograma de contagem de janelas por classe (diagnóstico)."""
+    """Histograma de janelas por classe (diagnóstico de balanceamento da predição)."""
     vc = pd.Series(y_pred_names).value_counts().sort_index()
     plt.figure(figsize=(7,4))
     vc.plot(kind="bar")
@@ -535,12 +384,12 @@ def plot_distribuicao_janelas(y_pred_names: List[str], out_dir: Path):
     plt.title("Distribuição de janelas por classe")
     plt.tight_layout()
     out_dir.mkdir(parents=True, exist_ok=True)
-    plt.savefig(out_dir / "pred_janelas_distribuicao.png", dpi=140)
-    plt.show()
+    plt.savefig(out_dir / "pred_janelas_distribuicao.png", dpi=160)
+    plt.close()
 
 
 def plot_linha_tempo_classes(idxs: List[Tuple[int,int]], y_pred_names: List[str], fs: float, out_dir: Path):
-    """Linha do tempo (step) de classes por janela; útil para checar estabilidade temporal."""
+    """Linha do tempo de classes por janela (centro da janela) — inspeciona estabilidade temporal."""
     t_centers = [((s+e)/2)/fs for (s,e) in idxs]
     classes = pd.Categorical(y_pred_names).codes
     plt.figure(figsize=(10,2.8))
@@ -550,29 +399,83 @@ def plot_linha_tempo_classes(idxs: List[Tuple[int,int]], y_pred_names: List[str]
     plt.title("Linha do tempo de classes (por janela)")
     plt.tight_layout()
     out_dir.mkdir(parents=True, exist_ok=True)
-    plt.savefig(out_dir / "pred_linha_tempo.png", dpi=140)
-    plt.show()
+    plt.savefig(out_dir / "pred_linha_tempo.png", dpi=160)
+    plt.close()
+
+
+def salvar_tabela_resumo_png(contagens: Dict[str, int], total_amostras: int, out_png: Path, title: str):
+    """
+    Renderiza uma tabela-resumo (PNG + SVG) contendo:
+      - colunas: Classe | Janelas | %
+      - rodapé: Total de amostras do CSV não rotulado (amostra-a-amostra)
+    """
+    df = pd.DataFrame(
+        {"Classe": list(contagens.keys()),
+         "Janelas": list(contagens.values())}
+    )
+    df["%"] = (df["Janelas"] / max(1, df["Janelas"].sum())) * 100.0
+
+    # formatação amigável, evitando conversões de strings indevidas
+    df_fmt = df.copy()
+    df_fmt["Janelas"] = df_fmt["Janelas"].astype(int).astype(str)
+    df_fmt["%"] = df["%"].map(lambda x: f"{x:.1f}")
+
+    # ===== renderização =====
+    fig_w, fig_h = 7.8, 3.2
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=300)
+    ax.axis("off")
+    ax.set_title(title, fontsize=13, pad=12)
+
+    table = ax.table(
+        cellText=df_fmt[["Classe", "Janelas", "%"]].values,
+        colLabels=["Classe", "Janelas", "%"],
+        loc="center",
+        cellLoc="center",
+        rowLoc="center",
+    )
+
+    # estilo
+    table.auto_set_font_size(False)
+    table.set_fontsize(10.5)
+    table.scale(1.0, 1.25)
+    header_color = "#E6E6E6"
+    edge_color   = "#B3B3B3"
+    for (r, c), cell in table.get_celld().items():
+        cell.set_edgecolor(edge_color)
+        cell.set_linewidth(0.6)
+        if r == 0:
+            cell.set_facecolor(header_color)
+            cell.get_text().set_weight("bold")
+
+    # rodapé com total de amostras (texto abaixo da tabela)
+    ax.text(0.5, 0.02, f"Total de amostras no CSV (amostra-a-amostra): {int(total_amostras):d}",
+            ha="center", va="bottom", fontsize=10, transform=ax.transAxes)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(out_png, bbox_inches="tight", pad_inches=0.5)
+    try:
+        plt.savefig(out_png.with_suffix(".svg"), bbox_inches="tight", pad_inches=0.5)
+    except Exception:
+        pass
+    plt.close(fig)
+
 
 # ======================================== PIPELINE ========================================
 
 def run_predict(csv_in: str = CSV_IN, csv_out: str = CSV_OUT):
     """
-    Executa a pipeline completa de inferência no CSV dado e salva as saídas.
-
-    Passos principais
-    -----------------
-    1) Leitura + estimativa de Fs (e reamostragem se necessário/indicado pelos metadados).
-    2) Pré-processamento, janelamento e extração de features.
-    3) Alinhamento de features e predição por janela (respeitando clf.classes_).
-    4) Suavização temporal, expansão por amostra, CSVs e plots de diagnóstico.
+    Pipeline completa de inferência: leitura, Fs/reamostragem, pré-processamento,
+    *features*, alinhamento, predição (com suavização opcional), salvamento de CSVs, plots e tabela PNG.
     """
-    # ---------------- (1) Ler CSV e estimar Fs ----------------
+    # ---------------- (1) Leitura + Fs ----------------
     df_raw = read_csv_unlabeled(csv_in)
     fs_detect = float(detectar_fs_por_timestamp(df_raw.index))
+    print(f">>> Iniciando 03-Predicao_ML.py ...")
     print(f"[diag] Fs detectada ≈ {fs_detect:.1f} Hz | amostras={len(df_raw)}")
 
-    # ---------------- (2) Carregar modelo/labels/metadados ----------------
+    # ---------------- (2) Modelo/labels/metadados ----------------
     clf, inv_label_map, feat_order, meta = load_model_and_labels(MODEL_PATH, LABELS_JSON)
+    print(f"[diag] inv_label_map (idx->nome): {inv_label_map}")
 
     fs = fs_detect
     fs_model = meta.get("fs", None)
@@ -586,136 +489,180 @@ def run_predict(csv_in: str = CSV_IN, csv_out: str = CSV_OUT):
         else:
             fs = fs_model
 
-    # Adaptar janela/overlap a metadados do treino (se existirem)
+    # Herdar janela/overlap do treino, se presentes no artefato
     global WIN_SEG, OVERLAP_FRAC
     WIN_SEG = float(meta.get("win_seg", WIN_SEG))
     OVERLAP_FRAC = float(meta.get("overlap", OVERLAP_FRAC))
 
-    # ---------------- (3) Pré-processar ----------------
+    # ---------------- (3) Pré-processamento ----------------
     df_prep = preprocess(df_raw[["ax","ay","az"]], fs, BANDPASS)
 
-    # ---------------- (4) Janelar + features ----------------
+    # ---------------- (4) Janelamento + features ----------------
     df_feats, idxs = extract_features(df_prep, fs)
     print(f"[diag] janelas={len(df_feats)}  (win={WIN_SEG:.2f}s, overlap={int(OVERLAP_FRAC*100)}%)")
 
-    # Diagnóstico rápido de features (sanidade)
+    # Diagnóstico rápido de sanidade
     for col in ["f_dom", "snr", "spec_entropy", "p_3_6", "p_6_9", "p_9_12"]:
         if col in df_feats.columns:
             med = float(np.median(df_feats[col]))
             print(f"[diag] mediana {col}: {med:.3f}")
 
-    # ---------------- (5) Alinhar colunas de features ----------------
-    if feat_order is not None:
-        missing = [c for c in feat_order if c not in df_feats.columns]
-        if len(missing) > 0.2 * len(feat_order):
-            raise RuntimeError("Inconsistência de features: muitas colunas esperadas estão ausentes. "
-                               f"Faltando: {missing}")
+    # ---------------- (4b) Regra simples (diagnóstico opcional) ----------------
+    try:
+        rule_labels = []
+        for i, row in df_feats.iterrows():
+            fdom = float(row.get("f_dom", np.nan))
+            if not np.isfinite(fdom):
+                rule_labels.append("desconhecido")
+            elif 4.0 <= fdom < 6.5:
+                rule_labels.append("tremor_parkinsoniano")
+            elif 6.5 <= fdom <= 10.5:
+                rule_labels.append("tremor_essencial")
+            else:
+                rule_labels.append("sem_tremor_patologico")
+        rule_series = pd.Series(rule_labels, name="regra")
+
+    except Exception:
+        rule_series = None
+
+    # ---------------- (5) Alinhar *features* com o treino ----------------
     df_feats_aligned = align_feature_columns(df_feats, feat_order)
 
-    # ---------------- (6) Predizer por janela (usando clf.classes_) ----------------
-    # MUITO IMPORTANTE:
-    #   y_proba[:, j] corresponde à classe clf.classes_[j].
-    #   Portanto, o índice “ganhador” é uma POSIÇÃO, e o rótulo correto é classes_[pos].
-    class_order = getattr(clf, "classes_", None)
+    # ---------------- (6) Predição por janela (decodificação robusta) ----------------
+    class_tokens = list(getattr(clf, "classes_", []))  # ex.: ['0','1','2'] (strings)
+    token2name = {}
+    for pos, tok in enumerate(class_tokens):
+        try:
+            idx = int(tok)  # se o token representa um inteiro (ex.: '0','1','2')
+        except Exception:
+            idx = pos       # caso contrário, usamos a posição como índice
+        token2name[str(tok)] = inv_label_map.get(idx, str(tok))
+
     if hasattr(clf, "predict_proba"):
         y_proba = clf.predict_proba(df_feats_aligned.values)
-        y_pos   = np.argmax(y_proba, axis=1)  # posição no vetor de classes
-        if class_order is not None:
-            y_raw = np.array(class_order)[y_pos]  # rótulo bruto na convenção do modelo
-        else:
-            y_raw = y_pos  # fallback improvável
+        y_pos   = np.argmax(y_proba, axis=1)
+        y_tok   = np.array(class_tokens)[y_pos]        # tokens na MESMA ordem de predict_proba
     else:
-        y_raw = clf.predict(df_feats_aligned.values)
+        y_tok   = clf.predict(df_feats_aligned.values) # pode vir token diretamente
         y_proba = None
-        y_pos = None
 
-    # Converte y_raw (que pode ser int ou string) para nomes humanos via inv_label_map
-    # - se for numérico: tenta mapear como índice
-    # - se for string: usa diretamente
-    y_pred_names = []
-    for r in y_raw:
-        if isinstance(r, (int, np.integer)):
-            y_pred_names.append(inv_label_map.get(int(r), f"classe_{int(r)}"))
-        else:
-            y_pred_names.append(str(r))
+    # nomes humanos garantidos
+    y_pred_names = [token2name[str(t)] for t in y_tok]
 
-    # Suavização temporal
-    # (se as classes forem strings, convertemos para códigos categóricos e suavizamos nesses códigos)
+    # suavização temporal (opcional)
     if SMOOTH_K >= 3 and SMOOTH_K % 2 == 1:
         cats = pd.Categorical(y_pred_names)
         smooth_codes = majority_vote(cats.codes.tolist(), k=SMOOTH_K)
         y_pred_names = [cats.categories[c] for c in smooth_codes]
 
-    # Diagnóstico: ordem das classes do modelo e medianas de probas
-    if class_order is not None:
-        print(f"[diag] ordem de classes do modelo: {list(map(str, class_order))}")
+    # diagnóstico de probas (em nomes humanos)
+    if class_tokens:
+        meds = None
         if y_proba is not None:
-            meds = {str(class_order[j]): float(np.median(y_proba[:, j])) for j in range(y_proba.shape[1])}
+            meds = { token2name[str(class_tokens[j])]: float(np.median(y_proba[:, j]))
+                     for j in range(y_proba.shape[1]) }
+        print(f"[diag] ordem de classes do modelo: {class_tokens}")
+        if meds is not None:
             print(f"[diag] medianas de probas por classe: {meds}")
 
-    # ---------------- (7) Salvar CSV por janela (depuração) ----------------
+    # ---------------- (7) CSV por janela (debug/auditoria) ----------------
     win_df = df_feats.copy()
     win_df.insert(0, "label_pred", y_pred_names)
-    if y_proba is not None and class_order is not None:
-        # nomear as colunas estritamente na ordem de clf.classes_
-        proba_cols = [f"proba_{str(c)}" for c in class_order]
-        for j, col in enumerate(proba_cols):
+    if y_proba is not None and class_tokens:
+        # nomes consistentes e curtos para prob_*
+        prob_cols = []
+        for tok in class_tokens:
+            human = token2name[str(tok)]
+            tag = _short_tag(human)
+            prob_cols.append(f"prob_{tag}")
+        for j, col in enumerate(prob_cols):
             win_df[col] = y_proba[:, j]
     Path(WIN_CSV).parent.mkdir(parents=True, exist_ok=True)
     win_df.to_csv(WIN_CSV, index=False, encoding="utf-8")
-    print(f"[diag] features salvas em: {WIN_CSV}")
+    print(f"[diag] features/janelas salvas em: {WIN_CSV}")
 
-    # ---------------- (8) Espalhar rótulo/probas para cada amostra ----------------
+    # ---------------- (8) Espalhar rótulos/probas para cada amostra ----------------
     label_per_sample = pd.Series(index=df_raw.index, dtype=object)
     proba_per_sample = None
-    if SAVE_PROBAS_PER_SAMPLE and (y_proba is not None) and (class_order is not None):
-        proba_per_sample = {str(class_order[j]): pd.Series(0.0, index=df_raw.index)
-                            for j in range(y_proba.shape[1])}
+    if SAVE_PROBAS_PER_SAMPLE and (y_proba is not None) and class_tokens:
+        proba_per_sample = {}
+        for j, tok in enumerate(class_tokens):
+            human = token2name[str(tok)]
+            tag = _short_tag(human)
+            proba_per_sample[tag] = pd.Series(0.0, index=df_raw.index)
 
-    for (s_e, lbl, i_win) in zip(extract_features(df_prep, fs)[1], y_pred_names, range(len(y_pred_names))):
-        s, e = s_e
-        label_per_sample.iloc[s:e] = lbl
+    for i_win, (s, e) in enumerate(idxs):
+        label_per_sample.iloc[s:e] = y_pred_names[i_win]
         if proba_per_sample is not None:
-            for j in range(y_proba.shape[1]):
-                cname = str(class_order[j])
-                proba_per_sample[cname].iloc[s:e] = float(y_proba[i_win, j])
+            for j, tok in enumerate(class_tokens):
+                tag = _short_tag(token2name[str(tok)])
+                proba_per_sample[tag].iloc[s:e] = float(y_proba[i_win, j])
 
-    # ---------------- (9) Escrever CSV final ----------------
+    # ---------------- (9) Escrever CSV final por amostra ----------------
     out_df = df_raw.copy()
     out_df.insert(len(out_df.columns), "label_pred", label_per_sample.values)
     if proba_per_sample is not None:
-        for cname, ser in proba_per_sample.items():
-            out_df.insert(len(out_df.columns), f"proba_{cname}", ser.values)
+        for tag, ser in proba_per_sample.items():
+            out_df.insert(len(out_df.columns), f"prob_{tag}", ser.values)
 
     Path(csv_out).parent.mkdir(parents=True, exist_ok=True)
     out_df.reset_index().rename(columns={"index": "timestamp"}).to_csv(csv_out, index=False, encoding="utf-8")
 
-    # ---------------- (10) Relato + plots ----------------
+    # ---------------- (10) Resumo (CSV + PNG) ----------------
+    contagens = pd.Series(y_pred_names).value_counts().sort_index()
+    contagens.to_csv(RESUMO_CSV, header=["count"])
+    print(f"[ok] Resumo salvo em: {RESUMO_CSV}")
+
+    if PLOTAR:
+        out_dir = Path(PLOTS_DIR)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        salvar_tabela_resumo_png(
+            contagens.to_dict(),
+            total_amostras=len(out_df),
+            out_png=out_dir / "pred_resumo.png",
+            title="Predições por classe (janelas) + total de amostras"
+        )
+        print(f"[ok] Tabela-resumo PNG: {out_dir / 'pred_resumo.png'}")
+
+    # ---------------- (11) Diagnósticos/alertas + Plots ----------------
+    if (contagens.sum() > 0) and (contagens.max() / contagens.sum() > 0.95):
+        print("\n[alert] >95% das janelas caíram na mesma classe.")
+        print("        Verifique: (a) Fs usada vs Fs do treino (campo 'fs' no artefato),")
+        print("                   (b) alinhamento de features (nomes/ordem e tipos numéricos),")
+        print("                   (c) banda do filtro (2–12 Hz) e a qualidade do sinal de entrada),")
+        print("                   (d) se o arquivo realmente contém apenas um tipo de tremor).")
+
+    # crosstab com regra simples (se disponível)
+    if rule_series is not None:
+        try:
+            ct = pd.crosstab(rule_series, pd.Series(y_pred_names, name="modelo"))
+            print("\n[debug] Crosstab (regra simples vs. modelo RF):")
+            print(ct)
+        except Exception:
+            pass
+
     print("\n=== RELATÓRIO (inferência) ===")
     print(f"Entrada : {csv_in}")
     print(f"Saída   : {csv_out}")
     print(f"Janelas : {len(y_pred_names):5d}  |  Fs usada: {fs:.2f} Hz  |  Janela: {WIN_SEG:.2f}s  Overlap: {int(OVERLAP_FRAC*100)}%")
-
     print("\nDistribuição de janelas por classe:")
-    print(pd.Series(y_pred_names).value_counts())
+    print(contagens)
 
     if PLOTAR:
         out_dir = Path(PLOTS_DIR)
         plot_distribuicao_janelas(y_pred_names, out_dir)
-        # para o eixo de tempo dos plots usamos 'fs' já validada
-        feats_tmp, idxs_tmp = df_feats, extract_features(df_prep, fs)[1]
-        plot_linha_tempo_classes(idxs_tmp, y_pred_names, fs, out_dir)
+        plot_linha_tempo_classes(idxs, y_pred_names, fs, out_dir)
 
     print("\n[ok] Inferência concluída com sucesso.")
+    print(">>> Fim.")
 
 
 # Execução direta
 if __name__ == "__main__":
     import sys, traceback
     try:
-        print(">>> Iniciando 03-predicao_ml.py ...", flush=True)
         run_predict(CSV_IN)
     except Exception as e:
         print("\n!! ERRO durante a execução:", e, file=sys.stderr, flush=True)
         traceback.print_exc()
-    print(">>> Fim.")
+        print(">>> Fim com erros.")
