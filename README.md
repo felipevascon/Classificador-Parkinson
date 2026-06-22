@@ -1,6 +1,6 @@
 # Classificador-DP
 
-Projeto para classificação de sinais de tremores associados à Doença de Parkinson (DP) e Tremor Essencial (TE), a partir de dados de acelerômetro (eixos X, Y, Z). O objetivo é auxiliar na diferenciação entre **Tremor Parkinsoniano (TP)**, **Tremor Essencial (TE)**, **Discinesia** e condições de **Sem tremor/Bradicinesia**.
+Projeto para classificação de sinais de tremores associados à Doença de Parkinson (DP) e Tremor Essencial (TE), a partir de dados de acelerômetro (eixos X, Y, Z). O objetivo é automatizar a diferenciação entre **Tremor Parkinsoniano (TP)**, **Tremor Essencial (TE)**, **Discinesia** e condições de **Sem tremor/Bradicinesia**.
 
 ---
 
